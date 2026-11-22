@@ -1459,6 +1459,153 @@ test('hedge entry still requires enough available USDT for the second margin and
   assert.equal(engine.state.slots.SHORT.tracked, null);
 });
 
+test('8.89 USDT can fund one hedge side without reserving margin for both sides', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true });
+  context.wallet = context.available = 8.89;
+  const result = await engine.cycle();
+  assert.equal(result.status, 'POSITION_OPEN');
+  assert.ok(engine.state.slots.LONG.tracked);
+  assert.equal(engine.state.slots.SHORT.tracked, null);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
+  assert.equal(engine.state.initialWalletUsdt, 10.8);
+});
+
+test('negative forward evidence remains the entry blocker even with sufficient single-side funds', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true });
+  context.wallet = context.available = 8.89;
+  for (const record of context.evidence) record.exitOutcome.simulatedNetPct = -0.5;
+  Object.assign(context.forecasts.records[0].exitPlan, { status: 'UNAVAILABLE', reason: 'NON_POSITIVE_EXPECTED_NET' });
+  const result = await engine.cycle();
+  assert.equal(result.reason, 'FORWARD_CRITERIA_NOT_MET');
+  assert.equal(result.evidence.matchesUserCriteria, false);
+  assert.ok(result.evidence.totalShadowNetUsdtAt100Notional < 0);
+  assert.equal((await engine.preflight()).reason, 'FORWARD_CRITERIA_NOT_MET');
+  assert.equal(context.writes.length, 0);
+});
+
+async function interruptProtectionReads(engine, exchange) {
+  const readPosition = exchange.fapiPrivateV3GetPositionRisk;
+  const readAlgorithms = exchange.fapiPrivateGetOpenAlgoOrders;
+  const unavailable = async () => { throw Object.assign(new Error('Request timed out'), { name: 'RequestTimeout' }); };
+  exchange.fapiPrivateV3GetPositionRisk = unavailable;
+  exchange.fapiPrivateGetOpenAlgoOrders = unavailable;
+  await assert.rejects(engine.engines.LONG.cycle({ manageOnly: true }), /timed out/);
+  exchange.fapiPrivateV3GetPositionRisk = readPosition;
+  exchange.fapiPrivateGetOpenAlgoOrders = readAlgorithms;
+  assert.equal(engine.state.slots.LONG.pausedReason, 'PROTECTION_FAILURE');
+}
+
+test('fresh verification of both protective orders clears a transient hedge protection pause', async t => {
+  const { engine, context, exchange } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  await interruptProtectionReads(engine, exchange);
+  await engine.cycle();
+  const slot = engine.state.slots.LONG;
+  assert.equal(slot.pausedReason, null);
+  assert.equal(slot.protectionRecovery.reason, 'PROTECTION_RECONFIRMED');
+  assert.equal(context.positions.length, 1);
+  assert.equal(context.algorithms.length, 2);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
+});
+
+test('an exchange SL close reconciles a transient protection pause only after confirmed flat and cleanup', async t => {
+  const { engine, context, exchange } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  await interruptProtectionReads(engine, exchange);
+  context.positions = [];
+  await engine.cycle();
+  assert.equal(engine.state.slots.LONG.pausedReason, 'PROTECTION_FAILURE');
+  await engine.cycle();
+  const slot = engine.state.slots.LONG;
+  assert.equal(slot.tracked, null);
+  assert.equal(slot.pausedReason, null);
+  assert.equal(slot.protectionRecovery.reason, 'TRANSIENT_PROTECTION_FAILURE_RECONCILED_FLAT');
+  assert.equal(context.algorithms.length, 0);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
+  assert.equal(slot.closed.length, 1);
+});
+
+test('a rejected protective submission keeps the hedge side paused after its safety close', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true, failTakeProfit: true });
+  await assert.rejects(engine.cycle(), /TP placement rejected/);
+  await engine.cycle();
+  const slot = engine.state.slots.LONG;
+  assert.equal(slot.tracked, null);
+  assert.equal(slot.pausedReason, 'PROTECTION_FAILURE');
+  assert.equal(slot.protectionFailure.stage, 'SUBMIT_TP');
+  assert.equal(slot.protectionFailure.allowFlatRecovery, false);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 2);
+});
+
+test('an unknown legacy protection pause is preserved after its position closes', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  engine.state.slots.LONG.pausedReason = 'PROTECTION_FAILURE';
+  context.positions = [];
+  await engine.cycle(); await engine.cycle();
+  assert.equal(engine.state.slots.LONG.tracked, null);
+  assert.equal(engine.state.slots.LONG.pausedReason, 'PROTECTION_FAILURE');
+});
+
+test('transient pause recovery survives restart and waits for confirmed protective cleanup', async t => {
+  const { engine, context, config, exchange } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  await interruptProtectionReads(engine, exchange);
+  const resumed = new PredictiveHedgeEngine({ config, exchange, state: structuredClone(engine.state),
+    save: () => {}, now: () => context.now, readForecasts: () => context.forecasts });
+  context.positions = [];
+  const cancel = exchange.fapiPrivateDeleteAlgoOrder;
+  exchange.fapiPrivateDeleteAlgoOrder = async () => ({});
+  await resumed.cycle(); await resumed.cycle();
+  assert.ok(resumed.state.slots.LONG.tracked);
+  assert.equal(resumed.state.slots.LONG.pausedReason, 'PROTECTION_FAILURE');
+  assert.match(resumed.state.lastManagementErrors[0].message, /cleanup has not been confirmed/);
+  exchange.fapiPrivateDeleteAlgoOrder = cancel;
+  await resumed.cycle();
+  assert.equal(resumed.state.slots.LONG.tracked, null);
+  assert.equal(resumed.state.slots.LONG.pausedReason, null);
+  assert.equal(resumed.state.slots.LONG.closed.length, 1);
+  assert.equal(context.algorithms.length, 0);
+});
+
+test('an uncertain protective submission cannot auto-resume solely because the safety close filled', async t => {
+  const { engine, context, exchange } = fixture(t, { adaptive: true, hedged: true });
+  const submit = exchange.fapiPrivatePostAlgoOrder;
+  exchange.fapiPrivatePostAlgoOrder = async params => {
+    if (params.type === 'TAKE_PROFIT_MARKET') throw Object.assign(new Error('Request timed out'), { name: 'RequestTimeout' });
+    return submit(params);
+  };
+  await assert.rejects(engine.cycle(), /timed out/);
+  await engine.cycle();
+  const slot = engine.state.slots.LONG;
+  assert.equal(slot.tracked, null);
+  assert.equal(slot.pausedReason, 'PROTECTION_FAILURE');
+  assert.equal(slot.protectionFailure.transient, true);
+  assert.equal(slot.protectionFailure.allowFlatRecovery, false);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 2);
+});
+
+test('successful protective verification preserves an unrelated safety pause', async t => {
+  const { engine } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  engine.state.slots.LONG.pausedReason = 'POSITION_OWNERSHIP_CHANGED';
+  await engine.cycle();
+  assert.equal(engine.state.slots.LONG.pausedReason, 'POSITION_OWNERSHIP_CHANGED');
+});
+
+test('protection failure diagnostics redact exchange credentials and signed request URLs', async t => {
+  const { engine, exchange } = fixture(t, { adaptive: true, hedged: true });
+  await engine.cycle();
+  exchange.apiKey = 'private-key-fixture'; exchange.secret = 'private-secret-fixture';
+  const unavailable = async () => { throw new Error('Request timeout signature=private-signature&key=' + exchange.apiKey + ' ' + exchange.secret); };
+  exchange.fapiPrivateV3GetPositionRisk = unavailable;
+  exchange.fapiPrivateGetOpenAlgoOrders = unavailable;
+  await assert.rejects(engine.engines.LONG.cycle({ manageOnly: true }), /timeout/);
+  const message = engine.state.slots.LONG.protectionFailure.message;
+  assert.doesNotMatch(message, /private-(signature|key-fixture|secret-fixture)/);
+  assert.match(message, /\[redacted\]/);
+});
+
 test('hedge mode blocks foreign positions without adopting, closing or cancelling them', async t => {
   const { engine, context } = fixture(t, { adaptive: true, hedged: true });
   await engine.cycle();

@@ -279,6 +279,7 @@ class PredictiveLiveEngine {
   async ensureProtection(snapshot) {
     this.assertEnabled();
     const tracked = this.state.tracked, plan = tracked.plan;
+    let stage = 'VALIDATE_PROTECTION';
     try {
       if (plan.riskPolicyId === this.config.riskPolicyId &&
           plan.reachabilityModelId === this.expectedReachabilityModelId) {
@@ -299,28 +300,53 @@ class PredictiveLiveEngine {
         await this.close('FILLED_ENTRY_OUTSIDE_BUDGET_OR_PROTECTION');
         return;
       }
+      stage = 'READ_PROTECTION';
       const algorithms = snapshot.algorithms ?? algoOrders(await this.exchange.fapiPrivateGetOpenAlgoOrders({ symbol: plan.symbol }));
       for (const kind of ['SL', 'TP']) {
         const clientId = kind === 'SL' ? plan.stopClientId : plan.takeClientId;
         const existing = algorithms.find(row => row.clientAlgoId === clientId);
         if (existing && protectionMatches(existing, plan, kind)) continue;
+        stage = 'CANCEL_' + kind;
         if (existing) await this.exchange.fapiPrivateDeleteAlgoOrder({ symbol: plan.symbol, algoId: existing.algoId });
+        stage = 'SUBMIT_' + kind;
         try { await this.exchange.fapiPrivatePostAlgoOrder(protectionParameters(plan, kind)); }
         catch (error) {
           const observed = algoOrders(await this.exchange.fapiPrivateGetOpenAlgoOrders({ symbol: plan.symbol }));
           if (!observed.some(row => protectionMatches(row, plan, kind))) throw error;
         }
       }
+      stage = 'VERIFY_PROTECTION';
       const verified = algoOrders(await this.exchange.fapiPrivateGetOpenAlgoOrders({ symbol: plan.symbol }));
       if (!['SL', 'TP'].every(kind => verified.some(row => protectionMatches(row, plan, kind)))) {
         throw new Error('Exchange has not confirmed both protective orders');
       }
-      tracked.protectedAt = this.now(); this.save();
+      tracked.protectedAt = this.now();
+      if (!this.state.intent && !tracked.closing) this.recoverProtectionPause('PROTECTION_RECONFIRMED', tracked);
+      this.save();
     } catch (error) {
-      this.state.pausedReason = 'PROTECTION_FAILURE'; this.save();
+      let message = String(error?.message || error).replace(/signature=[^&\s]+/g, 'signature=[redacted]');
+      for (const value of [this.exchange.apiKey, this.exchange.secret]) if (value) message = message.split(value).join('[redacted]');
+      const transient = ['RequestTimeout', 'NetworkError', 'ExchangeNotAvailable', 'DDoSProtection', 'RateLimitExceeded'].includes(error?.name) ||
+        ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND'].includes(error?.code) ||
+        /timed?\s*out|temporarily unavailable|service unavailable|rate limit|\b(429|502|503|504)\b/i.test(message);
+      const previous = this.state.protectionFailure;
+      const alreadyPaused = this.state.pausedReason === 'PROTECTION_FAILURE';
+      this.state.protectionFailure = { at: this.now(), stage, transient, entryOrderId: tracked.orderId,
+        forecastId: plan.forecastId, message: message.slice(0, 300),
+        allowFlatRecovery: transient && ['READ_PROTECTION', 'VERIFY_PROTECTION'].includes(stage) &&
+          (!alreadyPaused || (previous?.entryOrderId === tracked.orderId && previous.allowFlatRecovery === true)) };
+      if (!this.state.pausedReason) this.state.pausedReason = 'PROTECTION_FAILURE';
+      this.save();
       await this.close('PROTECTION_FAILURE');
       throw error;
     }
+  }
+
+  recoverProtectionPause(reason, tracked) {
+    if (this.state.pausedReason !== 'PROTECTION_FAILURE') return;
+    this.state.pausedReason = null;
+    this.state.protectionRecovery = { at: this.now(), reason, entryOrderId: tracked.orderId,
+      forecastId: tracked.plan.forecastId, failureAt: this.state.protectionFailure?.at ?? null };
   }
 
   recordCloseOrder(order) {
@@ -435,8 +461,19 @@ class PredictiveLiveEngine {
 
   async finalizeFlat(snapshot, reason = 'EXCHANGE_POSITION_CLOSED') {
     this.assertEnabled();
+    const tracked = this.state.tracked, failure = this.state.protectionFailure;
+    const recover = this.state.pausedReason === 'PROTECTION_FAILURE' && !this.state.intent &&
+      failure?.allowFlatRecovery === true && failure.entryOrderId === tracked.orderId &&
+      failure.forecastId === tracked.plan.forecastId;
     const algorithms = snapshot.algorithms ?? algoOrders(await this.exchange.fapiPrivateGetOpenAlgoOrders({ symbol: this.config.symbol }));
     await this.cancelOwnedOrders(algorithms);
+    if (recover) {
+      const remaining = algoOrders(await this.exchange.fapiPrivateGetOpenAlgoOrders({ symbol: this.config.symbol }));
+      if (remaining.some(row => row.positionSide === tracked.plan.positionSide &&
+          [tracked.plan.stopClientId, tracked.plan.takeClientId].includes(row.clientAlgoId))) {
+        throw new Error('Owned protection cleanup has not been confirmed; protection pause remains active');
+      }
+    }
     let walletUsdt = Number.isFinite(snapshot.walletUsdt) ? snapshot.walletUsdt : null;
     if (walletUsdt === null) {
       try {
@@ -445,7 +482,6 @@ class PredictiveLiveEngine {
         if (Number.isFinite(value)) walletUsdt = value;
       } catch {}
     }
-    const tracked = this.state.tracked;
     this.state.closed.push({ forecastId: tracked?.plan.forecastId || null,
       entryOrderId: tracked?.orderId || null, entryPrice: tracked?.entryPrice || null,
       entryClientId: tracked?.plan.entryClientId || null, positionSide: tracked?.plan.positionSide || null,
@@ -456,6 +492,7 @@ class PredictiveLiveEngine {
       positionExitPolicy: this.config.positionExitPolicy, directionReview: tracked?.directionReview || null,
       closedAt: this.now(), reason, walletUsdt });
     this.state.closed = this.state.closed.slice(-1000);
+    if (recover) this.recoverProtectionPause('TRANSIENT_PROTECTION_FAILURE_RECONCILED_FLAT', tracked);
     this.state.tracked = null; this.save();
   }
 

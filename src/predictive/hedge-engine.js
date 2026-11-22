@@ -200,6 +200,7 @@ class PredictiveHedgeEngine {
       positionExitPolicy: 'TP_SL_ONLY', timeBasedPositionExit: false, evidence };
     const blocked = this.entryBlock(snapshot, null, true);
     if (blocked) return { ...base, status: 'WAITING', reason: blocked };
+    if (!evidence.matchesUserCriteria) return { ...base, status: 'WAITING', reason: 'FORWARD_CRITERIA_NOT_MET' };
     const forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId);
     const side = forecast.exitPlan.side;
     if (this.state.slots[side].tracked || this.state.slots[side].intent) return { ...base, status: 'WAITING', reason: 'HEDGE_SIDE_ALREADY_OCCUPIED', side };
@@ -229,8 +230,11 @@ class PredictiveHedgeEngine {
       for (const side of SIDES) this.state.slots[side].initialWalletUsdt = snapshot.walletUsdt;
       this.persist();
     }
+    const source = this.readForecasts();
+    const evidence = candidateEvidence(source, this.config, this.expectedModelId, this.expectedReachabilityModelId);
+    if (!evidence.matchesUserCriteria) return { status: 'WAITING', reason: 'FORWARD_CRITERIA_NOT_MET', evidence, openSides: this.state.openSides };
     let forecast;
-    try { forecast = selectLiveForecast(this.readForecasts(), this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId); }
+    try { forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId); }
     catch (error) {
       if (error.code === 'EXIT_SETUP_REJECTED') return { status: 'WAITING', reason: error.reason, openSides: this.state.openSides };
       throw error;
