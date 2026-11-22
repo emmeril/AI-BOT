@@ -131,6 +131,13 @@ async function fetchCompletedCandles(exchange, symbol, clock = Date.now) {
   return normalizeKlines(raw.filter(row => Number(row[6]) < cutoff));
 }
 
+function nextCandlePollDelay(lastCandleCloseTime, now = Date.now(), failed = false) {
+  if (failed) return 5000;
+  const latestSettledClose = Math.floor((now - 2500) / 60000) * 60000 - 1;
+  if (!Number.isFinite(lastCandleCloseTime) || lastCandleCloseTime < latestSettledClose) return 2000;
+  return Math.max(1, Math.min(60000, lastCandleCloseTime + 60001 + 2500 - now));
+}
+
 async function main() {
   const dotenv = require('dotenv');
   dotenv.config({ path: path.resolve('.env.futures'), quiet: true });
@@ -184,6 +191,8 @@ async function main() {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   console.log('[PREDICTIVE V2] PRICE_DIRECTION SHADOW_ONLY ' + symbol);
+  console.log('[PREDICTIVE V2] ' + JSON.stringify({ scanSchedule: 'CANDLE_CLOSE', candleIntervalMs: 60000,
+    pollAfterCloseMs: 2500, staleCandleRetryMs: 2000, requestFailureRetryMs: 5000 }));
   console.log('[PREDICTIVE V2] ' + JSON.stringify({ simulationSizing: simulationSizing(), riskPolicyId: ADAPTIVE_POLICY_ID }));
   console.log('[PREDICTIVE AI] ' + JSON.stringify({ enabled: aiReviewConfig.enabled,
     model: aiReviewConfig.model, failureMode: aiReviewConfig.failureMode,
@@ -198,8 +207,10 @@ async function main() {
     }));
   }
   while (running) {
+    let lastCandleCloseTime = null, failed = false;
     try {
       const candles = await fetchCompletedCandles(exchange, symbol);
+      lastCandleCloseTime = candles.at(-1)?.closeTime;
       const now = Date.now();
       const features = currentFeatures(models, candles);
       const exitFeatures = exitModels.size ? buildDirectionFeatures(candles).at(-1) : null;
@@ -244,10 +255,11 @@ async function main() {
         console.log('[PREDICTIVE V2] ' + JSON.stringify(directionSummary(state.records)));
       }
     } catch (error) {
+      failed = true;
       console.error('[PREDICTIVE V2] ' + String(error?.message || error));
     }
     if (running) {
-      await delay(60000, undefined, { signal: shutdown.signal }).catch(error => {
+      await delay(nextCandlePollDelay(lastCandleCloseTime, Date.now(), failed), undefined, { signal: shutdown.signal }).catch(error => {
         if (error.name !== 'AbortError') throw error;
       });
     }
@@ -260,4 +272,4 @@ if (require.main === module) {
 }
 
 module.exports = { main, loadState, saveState, loadModels, currentFeatures, loadExitModels, loadReachabilityModels,
-  fetchPriceTick, fetchCompletedCandles };
+  fetchPriceTick, fetchCompletedCandles, nextCandlePollDelay };

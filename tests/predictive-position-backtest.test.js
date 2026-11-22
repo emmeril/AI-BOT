@@ -76,7 +76,7 @@ test('funding and commissions reconcile to the wallet for both position sides', 
   }
 });
 
-test('forward eligibility cannot see an outcome until the full prediction horizon completes', () => {
+test('forward evidence sees early TP/SL outcomes while direction waits for its horizon', () => {
   const inputs = fixture(63), config = buildLiveConfig();
   const window = { from: inputs.from, to: inputs.to };
   const truths = inputs.frames.map(() => null);
@@ -84,11 +84,31 @@ test('forward eligibility cannot see an outcome until the full prediction horizo
   const first = causalGates(inputs.candles, inputs.frames, truths, window, config, 'direction', 'reachability');
   truths[0] = { direction: { correct: false }, exit: { simulatedNetPct: -1, exitCloseTime: inputs.candles[5].closeTime } };
   const second = causalGates(inputs.candles, inputs.frames, truths, window, config, 'direction', 'reachability');
-  assert.deepEqual(first.slice(0, 60), second.slice(0, 60));
+  assert.deepEqual(first.slice(0, 5), second.slice(0, 5));
+  assert.equal(first[4].completedShadowTrades, 0);
+  assert.equal(first[5].completedShadowTrades, 1);
+  assert.equal(first[5].totalShadowNetUsdtAt100Notional, 1);
+  assert.equal(second[5].totalShadowNetUsdtAt100Notional, -1);
+  assert.equal(first[5].matchesUserCriteria, false);
   assert.equal(first[59].directionEvaluated, 0);
-  assert.equal(first[59].completedShadowTrades, 0);
+  assert.equal(first[59].completedShadowTrades, 1);
   assert.equal(first[60].matchesUserCriteria, true);
   assert.equal(second[60].matchesUserCriteria, false);
+});
+
+test('seeded direction evidence cannot use a future profitable exit before its candle closes', () => {
+  const inputs = fixture(10), config = buildLiveConfig();
+  const seedTime = inputs.from - 7200000;
+  const seed = [{ ...inputs.frames[0].forecast, candleCloseTime: seedTime,
+    targetCloseTime: seedTime + 3600000, createdAt: new Date(seedTime + 1).toISOString(), outcome: { correct: true } }];
+  const truths = inputs.frames.map(() => null);
+  truths[0] = { direction: { correct: false }, exit: { simulatedNetPct: 1, exitCloseTime: inputs.candles[5].closeTime } };
+  const gates = causalGates(inputs.candles, inputs.frames, truths, { from: inputs.from, to: inputs.to },
+    config, 'direction', 'reachability', seed);
+  assert.equal(gates[4].directionAccuracy, 1);
+  assert.equal(gates[4].matchesUserCriteria, false);
+  assert.equal(gates[5].matchesUserCriteria, true);
+  assert.equal(gates[5].directionEvaluated, 1);
 });
 
 test('the live session loss threshold stops further entries after accumulated losses', () => {

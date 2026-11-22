@@ -6,20 +6,22 @@ function scoreExitPlan(forecast, candles, referenceIndex) {
   const plan = forecast.exitPlan;
   if (plan?.status !== 'ESTIMATED') return null;
   const start = referenceIndex ?? candles.findIndex(c => c.closeTime === forecast.candleCloseTime);
-  if (!Number.isInteger(start) || start < 0 || candles[start]?.closeTime !== forecast.candleCloseTime || !candles[start + forecast.horizon] ||
-      candles[start + forecast.horizon].closeTime !== forecast.targetCloseTime) return null;
+  if (!Number.isInteger(start) || start < 0 || candles[start]?.closeTime !== forecast.candleCloseTime ||
+      !Number.isInteger(forecast.horizon) || forecast.horizon < 1 ||
+      forecast.targetCloseTime !== forecast.candleCloseTime + forecast.horizon * 60000) return null;
   const long = plan.side === 'LONG', direction = long ? 1 : -1;
   const fee = plan.costAssumptions.feePctPerSide / 100;
   const slip = plan.costAssumptions.slippagePctPerSide / 100;
   const first = candles[start + 1];
+  if (!first || first.closeTime !== forecast.candleCloseTime + 60000) return null;
   const entry = first.open * (1 + direction * slip);
   if (long ? entry >= plan.takeProfit || entry <= plan.stopLoss : entry <= plan.takeProfit || entry >= plan.stopLoss) {
     return accountExitOutcome({ result: 'SKIPPED_ENTRY_GAP', simulatedOnly: true,
-      entryPrice: entry, simulatedNetPct: null }, plan);
+      entryPrice: entry, exitCloseTime: first.closeTime, simulatedNetPct: null }, plan);
   }
-  let exit = candles[start + forecast.horizon].close, result = 'TIMEOUT', ambiguous = false;
+  let exit, result = null, ambiguous = false;
   let exitCloseTime = forecast.targetCloseTime;
-  for (let i = start + 1; i <= start + forecast.horizon; i++) {
+  for (let i = start + 1; i <= Math.min(start + forecast.horizon, candles.length - 1); i++) {
     const c = candles[i];
     if (c.closeTime !== forecast.candleCloseTime + (i - start) * 60000) return null;
     const stopGap = long ? c.open <= plan.stopLoss : c.open >= plan.stopLoss;
@@ -31,7 +33,9 @@ function scoreExitPlan(forecast, candles, referenceIndex) {
     if (targetGap) { exit = plan.takeProfit; result = 'TP'; break; }
     if (stop) { exit = plan.stopLoss; result = 'SL'; ambiguous = target; break; }
     if (target) { exit = plan.takeProfit; result = 'TP'; break; }
+    if (i === start + forecast.horizon) { exit = c.close; result = 'TIMEOUT'; }
   }
+  if (!result) return null;
   const exitFill = exit * (1 - direction * slip);
   return accountExitOutcome({ result, ambiguous, exitCloseTime, simulatedOnly: true, entryPrice: entry, exitPrice: exitFill,
     simulatedNetPct: (direction * (exitFill / entry - 1) - fee * (1 + exitFill / entry)) * 100 }, plan);

@@ -150,15 +150,19 @@ test('non-directional, stale or mismatched forecasts cannot produce executable p
   assert.throws(() => planExit(forecast(), { ...exitModel(), symbol: 'BTCUSDT' }, features()), /Incompatible/);
 });
 
-test('exit scoring waits for the horizon, gives ambiguous touches to SL, and remains idempotent', () => {
+test('exit scoring records an observed SL before the horizon and remains idempotent', () => {
   const f = forecast(), data = candles();
   f.exitPlan = planExit(f, exitModel(), features(), { feePct: 0, slippagePct: 0 });
   data[1].high = 101; data[1].low = 99;
-  assert.equal(scoreExitPlan(f, data.slice(0, 15)), null);
+  const early = scoreExitPlan(f, data.slice(0, 2));
   const result = scoreExitPlan(f, data);
+  assert.deepEqual(early, result);
   assert.equal(result.result, 'SL');
   assert.equal(result.ambiguous, true);
   assert.ok(result.simulatedNetPct < 0);
+  assert.equal(scorePendingDirection([f], data.slice(0, 2)).length, 1);
+  assert.equal(f.outcome, undefined);
+  assert.equal(scorePendingDirection([f], data.slice(0, 2)).length, 0);
   assert.equal(scorePendingDirection([f], data).length, 1);
   assert.equal(scorePendingDirection([f], data).length, 0);
   assert.equal(exitSummary([f]).results.SL, 1);
@@ -179,7 +183,59 @@ test('entry gaps are skipped and later stop gaps fill at the adverse candle open
   const result = scoreExitPlan(f, data);
   assert.equal(result.result, 'SL_GAP');
   assert.equal(result.exitPrice, 98);
+  assert.deepEqual(scoreExitPlan(f, data.filter((_, i) => i !== 7)), result);
+  assert.equal(scoreExitPlan(f, data.filter((_, i) => i !== 1)), null);
+});
+
+for (const side of ['LONG', 'SHORT']) {
+  test(side + ' TP and SL outcomes are known from the first observed touch without future candles', () => {
+    const f = forecast(side === 'LONG' ? 'UP' : 'DOWN'), data = candles();
+    f.exitPlan = { status: 'ESTIMATED', side, takeProfit: side === 'LONG' ? 101 : 99,
+      stopLoss: side === 'LONG' ? 99 : 101, costAssumptions: { feePctPerSide: 0.05, slippagePctPerSide: 0.02 } };
+    for (const kind of ['TP', 'SL']) {
+      const touched = structuredClone(data);
+      const highTouch = (side === 'LONG') === (kind === 'TP');
+      touched[2][highTouch ? 'high' : 'low'] = highTouch ? 102 : 98;
+      const early = scoreExitPlan(f, touched.slice(0, 3));
+      assert.equal(early.result, kind);
+      assert.equal(early.exitCloseTime, data[2].closeTime);
+      assert.deepEqual(early, scoreExitPlan(f, touched));
+      assert.ok(Number.isFinite(early.simulatedNetUsdt));
+      assert.ok(early.feesUsdt > 0);
+    }
+  });
+}
+
+test('a trade with no TP or SL touch stays pending until the horizon closes', () => {
+  const f = forecast(), data = candles();
+  f.exitPlan = { status: 'ESTIMATED', side: 'LONG', takeProfit: 101, stopLoss: 99,
+    costAssumptions: { feePctPerSide: 0.05, slippagePctPerSide: 0.02 } };
+  for (const length of [1, 2, 8, 15]) assert.equal(scoreExitPlan(f, data.slice(0, length)), null);
+  const result = scoreExitPlan(f, data.slice(0, 16));
+  assert.equal(result.result, 'TIMEOUT');
+  assert.equal(result.exitCloseTime, f.targetCloseTime);
+  assert.deepEqual(result, scoreExitPlan(f, data));
   assert.equal(scoreExitPlan(f, data.filter((_, i) => i !== 7)), null);
+});
+
+test('a missing candle before an apparent target prevents early outcome scoring', () => {
+  const f = forecast(), data = candles();
+  f.exitPlan = { status: 'ESTIMATED', side: 'LONG', takeProfit: 101, stopLoss: 99,
+    costAssumptions: { feePctPerSide: 0, slippagePctPerSide: 0 } };
+  data[3].high = 102;
+  assert.equal(scoreExitPlan(f, data.slice(0, 4).filter((_, i) => i !== 2)), null);
+  assert.equal(scoreExitPlan(f, data.slice(0, 4)).result, 'TP');
+});
+
+test('an entry gap can be classified on the first completed entry candle', () => {
+  const f = forecast(), data = candles();
+  f.exitPlan = { status: 'ESTIMATED', side: 'LONG', takeProfit: 101, stopLoss: 99,
+    costAssumptions: { feePctPerSide: 0, slippagePctPerSide: 0 } };
+  data[1].open = 102;
+  const outcome = scoreExitPlan(f, data.slice(0, 2));
+  assert.equal(outcome.result, 'SKIPPED_ENTRY_GAP');
+  assert.equal(outcome.executedNotionalUsdt, 0);
+  assert.equal(outcome.simulatedNetUsdt, null);
 });
 
 test('each completed shadow trade uses fixed 100 USDT even after previous wins or losses', () => {

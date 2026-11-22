@@ -14,7 +14,7 @@ const { splitDirectionRows, trainAndEvaluateDirection } =
 const { forecastDirection, scoreDirection, scorePendingDirection, directionSummary } =
   require('../src/predictive/direction-forward');
 const { loadState, saveState, loadModels } = require('../scripts/start-predictive-shadow');
-const { currentFeatures, fetchCompletedCandles } = require('../scripts/start-predictive-shadow');
+const { currentFeatures, fetchCompletedCandles, nextCandlePollDelay } = require('../scripts/start-predictive-shadow');
 const { SCHEMA, NAMES, buildDirectionFeatures } = require('../src/predictive/direction-features');
 const { predictBoosted, validateBoostedClassifier, predictEnsemble } = require('../src/predictive/boosted-classifier');
 const { selectValidationCandidate, pairedDayInterval } = require('../scripts/research-predictive-direction');
@@ -55,6 +55,33 @@ test('market input waits two seconds after a candle close before using that cand
   const settled = await fetchCompletedCandles(exchange, 'DOGEUSDT', () => raw.at(-1)[6] + 2500);
   assert.equal(early.length, 99);
   assert.equal(settled.length, 100);
+});
+
+test('forecast polling follows candle boundaries instead of adding a minute after processing', () => {
+  const close = Date.UTC(2026, 10, 22, 6, 30) - 1;
+  const nextPoll = close + 60000 + 2501;
+  for (const elapsed of [3000, 15000, 59000]) {
+    const now = close + elapsed;
+    assert.equal(now + nextCandlePollDelay(close, now), nextPoll);
+  }
+});
+
+test('a delayed candle response retries promptly instead of missing another minute', () => {
+  const close = Date.UTC(2026, 10, 22, 6, 30) - 1;
+  assert.equal(nextCandlePollDelay(close, close + 65000), 2000);
+  assert.equal(nextCandlePollDelay(close, close + 185000), 2000);
+  assert.equal(nextCandlePollDelay(null, close + 3000), 2000);
+});
+
+test('market request errors retry in five seconds without waiting for the next candle', () => {
+  const close = Date.UTC(2026, 10, 22, 6, 30) - 1;
+  assert.equal(nextCandlePollDelay(close, close + 3000, true), 5000);
+});
+
+test('poll scheduling waits for the settlement buffer before requesting the next closed candle', () => {
+  const close = Date.UTC(2026, 10, 22, 6, 30) - 1;
+  assert.equal(nextCandlePollDelay(close, close + 60001), 2500);
+  assert.equal(nextCandlePollDelay(close, close + 62001), 500);
 });
 
 test('direction labels compare future close with reference close, including exact equality', () => {

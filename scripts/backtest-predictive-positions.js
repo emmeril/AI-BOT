@@ -16,7 +16,7 @@ const { buildLiveConfig, candidateEvidence } = require('../src/predictive/live-p
 const { simulatePositionPolicy } = require('../src/predictive/position-backtester');
 
 function causalGates(candles, frames, truths, window, config, directionModelId, reachabilityModelId, seed = []) {
-  const records = [], pending = [], gates = new Array(candles.length);
+  const records = [], pending = [], pendingExits = [], gates = new Array(candles.length);
   for (const row of seed) {
     if (Date.parse(row.createdAt) > window.from || row.candleCloseTime > window.from) continue;
     const record = { ...row, outcome: null, exitOutcome: null, exitPlan: null };
@@ -30,11 +30,19 @@ function causalGates(candles, frames, truths, window, config, directionModelId, 
     if (time < window.from || time > window.to || !frames[i]) continue;
     const record = { ...frames[i].forecast, outcome: null, exitOutcome: null };
     records.push(record); pending.push({ record, truth: truths[i] });
+    const exit = truths[i]?.exit;
+    if (exit) pendingExits.push({ record, exit, availableAt: Number.isFinite(exit.exitCloseTime) &&
+      exit.exitCloseTime > record.candleCloseTime && exit.exitCloseTime <= record.targetCloseTime ?
+      exit.exitCloseTime : record.targetCloseTime });
     if (records.length > 2000) records.splice(0, records.length - 2000);
     while (cursor < pending.length && pending[cursor].record.targetCloseTime <= time) {
       const completed = pending[cursor++];
       completed.record.outcome = completed.truth?.direction || null;
-      completed.record.exitOutcome = completed.truth?.exit || null;
+    }
+    for (let j = pendingExits.length - 1; j >= 0; j--) {
+      if (pendingExits[j].availableAt > time) continue;
+      pendingExits[j].record.exitOutcome = pendingExits[j].exit;
+      pendingExits.splice(j, 1);
     }
     gates[i] = candidateEvidence({ records }, config, directionModelId, reachabilityModelId);
   }
