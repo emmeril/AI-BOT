@@ -97,7 +97,8 @@ async function main(directory) {
     settings: { initialWalletUsdt: 10.8, marginUsdt: 5, leverage: 10, targetNotionalUsdt: 50,
       maxPositions: 1, compounding: false, sessionLossEntryPauseUsdt: 5,
       costs: { feePctPerSide: 0.05, slippagePctPerSide: 0.02, fundingIncluded: true },
-      causalForwardGate: true, directionSeedObservations: seed.length, historicalGeminiDecisions: 'NOT_RECONSTRUCTED' },
+      entryCriterion: config.entryCriterion, historicalResultsGate: false,
+      directionSeedObservations: seed.length, historicalGeminiDecisions: 'NOT_RECONSTRUCTED' },
     assumptions: [
       'All predictors use completed candles; signals execute at the next one-minute candle open',
       'An exited position can produce the next entry only after another completed candle',
@@ -108,17 +109,17 @@ async function main(directory) {
       'Gemini filtering is excluded; this evaluates the primary method and its outage fallback',
       'Historical audit data were previously inspected; subsequent-model data are a retrospective replay of the new holding rule',
       'Historical market filters use the captured current DOGE exchange metadata',
-      'Forward eligibility retains approximately 2000 one-hour forecasts, matching the shared 6000-record three-horizon worker limit',
+      'Historical statistics retain approximately 2000 one-hour forecasts for reporting; entries use per-forecast positive expected net',
     ], windows: [] };
   for (const window of manifest.windows) {
     const gates = causalGates(candles, frames, truths, window, config, direction.modelId, reachability.modelId,
       window.id === 'POST_FREEZE_REPLAY' ? seed : []);
-    const firstPass = gates.findIndex(g => g?.matchesUserCriteria);
+    const firstPass = gates.findIndex(g => g?.historicalCriteriaMet);
     const result = { ...window, fromIso: new Date(window.from).toISOString(), toIso: new Date(window.to).toISOString(),
-      firstForwardGatePassAt: firstPass >= 0 ? new Date(candles[firstPass].closeTime).toISOString() : null,
-      finalForwardEvidence: gates.filter(Boolean).at(-1), strategies: {} };
+      firstHistoricalCriterionMetAt: firstPass >= 0 ? new Date(candles[firstPass].closeTime).toISOString() : null,
+      finalHistoricalEvidence: gates.filter(Boolean).at(-1), strategies: {} };
     for (const policy of ['HORIZON', 'PREDICTION_REVERSAL']) {
-      const replay = simulatePositionPolicy({ candles, frames, gates, market, reachabilityModel: reachability,
+      const replay = simulatePositionPolicy({ candles, frames, market, reachabilityModel: reachability,
         funding, from: window.from, to: window.to, policy });
       result.strategies[policy] = replay.summary;
       const prefix = window.id.toLowerCase() + '-' + policy.toLowerCase();

@@ -89,11 +89,13 @@ test('forward evidence sees early TP/SL outcomes while direction waits for its h
   assert.equal(first[5].completedShadowTrades, 1);
   assert.equal(first[5].totalShadowNetUsdtAt100Notional, 1);
   assert.equal(second[5].totalShadowNetUsdtAt100Notional, -1);
-  assert.equal(first[5].matchesUserCriteria, false);
+  assert.equal(first[5].historicalCriteriaMet, false);
   assert.equal(first[59].directionEvaluated, 0);
   assert.equal(first[59].completedShadowTrades, 1);
-  assert.equal(first[60].matchesUserCriteria, true);
-  assert.equal(second[60].matchesUserCriteria, false);
+  assert.equal(first[60].historicalCriteriaMet, true);
+  assert.equal(second[60].historicalCriteriaMet, false);
+  assert.equal(first[60].usedForEntry, false);
+  assert.equal(second[60].usedForEntry, false);
 });
 
 test('seeded direction evidence cannot use a future profitable exit before its candle closes', () => {
@@ -106,9 +108,23 @@ test('seeded direction evidence cannot use a future profitable exit before its c
   const gates = causalGates(inputs.candles, inputs.frames, truths, { from: inputs.from, to: inputs.to },
     config, 'direction', 'reachability', seed);
   assert.equal(gates[4].directionAccuracy, 1);
-  assert.equal(gates[4].matchesUserCriteria, false);
-  assert.equal(gates[5].matchesUserCriteria, true);
+  assert.equal(gates[4].historicalCriteriaMet, false);
+  assert.equal(gates[5].historicalCriteriaMet, true);
+  assert.equal(gates[5].usedForEntry, false);
   assert.equal(gates[5].directionEvaluated, 1);
+});
+
+test('backtest entry uses the positive current prediction while ignoring a negative historical gate', () => {
+  const inputs = fixture(8);
+  const gates = inputs.frames.map(() => ({ matchesUserCriteria: false, historicalCriteriaMet: false,
+    totalShadowNetUsdtAt100Notional: -100, directionAccuracy: 0.1, usedForEntry: false }));
+  const replay = simulatePositionPolicy({ ...inputs, gates, policy: 'PREDICTION_REVERSAL' });
+  assert.ok(replay.summary.openPositionAtEnd);
+  assert.equal(replay.summary.openPositionAtEnd.entryTime, inputs.candles[1].time);
+  assert.equal(replay.summary.skipped?.FORWARD_CRITERIA_NOT_MET, undefined);
+  inputs.frames[0].forecast.exitPlan.expectedNetPct = -0.1;
+  const blocked = simulatePositionPolicy({ ...inputs, gates, policy: 'PREDICTION_REVERSAL' });
+  assert.equal(blocked.summary.openPositionAtEnd, null);
 });
 
 test('the live session loss threshold stops further entries after accumulated losses', () => {

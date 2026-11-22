@@ -95,10 +95,11 @@ test('counterfactual outcomes remain separate from selected policy winrate', () 
   assert.equal(diagnostics.rejected.candidates, 1); assert.equal(diagnostics.usedForLiveGate, false);
   f.horizon = 60; f.outcome = { correct: true };
   const evidence = candidateEvidence({ records: [f] }, buildLiveConfig(), f.modelId, 'r');
-  assert.equal(evidence.completedShadowTrades, 0); assert.equal(evidence.matchesUserCriteria, false);
+  assert.equal(evidence.completedShadowTrades, 0); assert.equal(evidence.historicalCriteriaMet, false);
+  assert.equal(evidence.usedForEntry, false);
 });
 
-test('one-position evidence requires positive net and excludes profits from overlapping alternatives', () => {
+test('historical statistics exclude profits from overlapping alternatives and never gate entry', () => {
   const rows = [1, 2, 4].map((minute, i) => ({ ...forecast(), candleCloseTime: minute * 60000,
     targetCloseTime: (minute + 60) * 60000, outcome: { correct: true },
     exitPlan: { status: 'ESTIMATED', riskPolicyId: ADAPTIVE_POLICY_ID, reachabilityModelId: 'r' },
@@ -107,11 +108,13 @@ test('one-position evidence requires positive net and excludes profits from over
   const evidence = candidateEvidence({ records: rows }, buildLiveConfig(), rows[0].modelId, 'r');
   assert.equal(evidence.completedShadowTrades, 2); assert.equal(evidence.netWinRate, 0.5);
   assert.equal(evidence.totalShadowNetUsdtAt100Notional, 0);
-  assert.equal(evidence.overlappingForecasts, false); assert.equal(evidence.matchesUserCriteria, false);
+  assert.equal(evidence.overlappingForecasts, false); assert.equal(evidence.historicalCriteriaMet, false);
+  assert.equal(evidence.usedForEntry, false);
   rows[0].exitOutcome.simulatedNetPct = 2;
   const positive = candidateEvidence({ records: rows }, buildLiveConfig(), rows[0].modelId, 'r');
   assert.equal(positive.totalShadowNetUsdtAt100Notional, 1);
-  assert.equal(positive.netWinRate, 0.5); assert.equal(positive.matchesUserCriteria, true);
+  assert.equal(positive.netWinRate, 0.5); assert.equal(positive.historicalCriteriaMet, true);
+  assert.equal(positive.usedForEntry, false);
   const pending = { ...rows[0], exitOutcome: undefined };
   assert.equal(sequentialExitRecords([pending, ...rows.slice(1)]).length, 1);
 });

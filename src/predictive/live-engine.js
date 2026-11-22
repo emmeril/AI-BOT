@@ -145,8 +145,8 @@ class PredictiveLiveEngine {
     const aiReview = this.reviewEntry(forecast);
     const plan = buildEntryPlan(this.config, forecast, snapshot.market, snapshot.book, snapshot.availableUsdt,
       snapshot.hedgeMode, this.now(), this.reachabilityModel);
-    return { status: !evidence.matchesUserCriteria ? 'BLOCKED_BY_FORWARD_RESULTS' :
-      !aiReview.approved ? 'BLOCKED_BY_AI_REVIEW' : 'CONFIGURATION_VERIFIED_READ_ONLY',
+    return { status: !aiReview.approved ? 'BLOCKED_BY_AI_REVIEW' : 'CONFIGURATION_VERIFIED_READ_ONLY',
+      entryCriterion: this.config.entryCriterion,
       orderExecutionEnabled: false,
       positionExitPolicy: this.config.positionExitPolicy,
       timeBasedPositionExit: this.config.positionExitPolicy === 'HORIZON',
@@ -566,7 +566,6 @@ class PredictiveLiveEngine {
     }
     const source = this.readForecasts();
     const evidence = candidateEvidence(source, this.config, this.expectedModelId, this.expectedReachabilityModelId);
-    if (!evidence.matchesUserCriteria) return { status: 'WAITING', reason: 'FORWARD_CRITERIA_NOT_MET', evidence };
     let forecast;
     try {
       forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId);
@@ -583,7 +582,7 @@ class PredictiveLiveEngine {
     if (aiReview.enabled) plan.aiReview = aiReview;
     await this.enter(plan);
     return { status: this.state.tracked ? 'POSITION_OPEN' : this.state.intent ? 'ENTRY_PENDING' : 'FLAT',
-      aiReview: plan.aiReview || aiReview };
+      entryCriterion: this.config.entryCriterion, evidence, aiReview: plan.aiReview || aiReview };
   }
 }
 

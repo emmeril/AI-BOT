@@ -194,14 +194,18 @@ class PredictiveHedgeEngine {
     this.engines.LONG.validateAccount(snapshot);
     const source = this.readForecasts();
     const evidence = candidateEvidence(source, this.config, this.expectedModelId, this.expectedReachabilityModelId);
-    const base = { orderExecutionEnabled: false, maxOpenPositions: 2, maxPositionsPerSide: 1,
+    const base = { orderExecutionEnabled: false, entryCriterion: this.config.entryCriterion, maxOpenPositions: 2, maxPositionsPerSide: 1,
       targetNotionalUsdtPerSide: this.config.notionalUsdt, maxTotalNotionalUsdt: this.config.maxTotalNotionalUsdt,
       hedgeMode: snapshot.hedgeMode, availableUsdt: snapshot.availableUsdt, walletUsdt: snapshot.walletUsdt,
       positionExitPolicy: 'TP_SL_ONLY', timeBasedPositionExit: false, evidence };
     const blocked = this.entryBlock(snapshot, null, true);
     if (blocked) return { ...base, status: 'WAITING', reason: blocked };
-    if (!evidence.matchesUserCriteria) return { ...base, status: 'WAITING', reason: 'FORWARD_CRITERIA_NOT_MET' };
-    const forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId);
+    let forecast;
+    try { forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId); }
+    catch (error) {
+      if (error.code === 'EXIT_SETUP_REJECTED') return { ...base, status: 'WAITING', reason: error.reason };
+      throw error;
+    }
     const side = forecast.exitPlan.side;
     if (this.state.slots[side].tracked || this.state.slots[side].intent) return { ...base, status: 'WAITING', reason: 'HEDGE_SIDE_ALREADY_OCCUPIED', side };
     return { ...await this.engines[side].preflight(), ...base, side };
@@ -232,11 +236,11 @@ class PredictiveHedgeEngine {
     }
     const source = this.readForecasts();
     const evidence = candidateEvidence(source, this.config, this.expectedModelId, this.expectedReachabilityModelId);
-    if (!evidence.matchesUserCriteria) return { status: 'WAITING', reason: 'FORWARD_CRITERIA_NOT_MET', evidence, openSides: this.state.openSides };
     let forecast;
     try { forecast = selectLiveForecast(source, this.config, this.expectedModelId, this.now(), this.expectedReachabilityModelId); }
     catch (error) {
-      if (error.code === 'EXIT_SETUP_REJECTED') return { status: 'WAITING', reason: error.reason, openSides: this.state.openSides };
+      if (error.code === 'EXIT_SETUP_REJECTED') return { status: 'WAITING', reason: error.reason,
+        entryCriterion: this.config.entryCriterion, evidence, openSides: this.state.openSides };
       throw error;
     }
     const side = forecast.exitPlan.side, slot = this.state.slots[side];

@@ -394,10 +394,13 @@ test('live runtime state survives restart with pending intent and owned protecti
   assert.equal(fs.statSync(config.stateFile).mode & 0o777, 0o600);
 });
 
-test('entry waits unless direction accuracy exceeds 50% and completed net PnL is positive', async t => {
+test('historical accuracy and completed net results are report-only for a positive current prediction', async t => {
   const scenarios = [
     { name: 'direction accuracy is exactly 50%', change: records => {
       records.forEach((r, i) => { r.outcome.correct = i < 2; });
+    } },
+    { name: 'direction accuracy is below 50%', change: records => {
+      records.forEach(r => { r.outcome.correct = false; });
     } },
     { name: 'net PnL is exactly zero', change: records => {
       records.forEach((r, i) => { r.exitOutcome.simulatedNetPct = [1, -0.5, -0.25, -0.25][i]; });
@@ -411,33 +414,38 @@ test('entry waits unless direction accuracy exceeds 50% and completed net PnL is
   ];
   for (const scenario of scenarios) {
     await t.test(scenario.name, async child => {
-      const { engine, context, config } = fixture(child);
+      const { engine, context, config } = fixture(child, { adaptive: true });
       scenario.change(context.evidence);
-      assert.equal(candidateEvidence(context.forecasts, config, 'frozen-60-model').matchesUserCriteria, false);
+      assert.equal(candidateEvidence(context.forecasts, config, 'frozen-60-model').historicalCriteriaMet, false);
       const preview = await engine.preflight();
-      assert.equal(preview.status, 'BLOCKED_BY_FORWARD_RESULTS');
+      assert.equal(preview.status, 'CONFIGURATION_VERIFIED_READ_ONLY');
+      assert.equal(preview.evidence.usedForEntry, false);
+      assert.equal(preview.entryCriterion, 'PER_FORECAST_POSITIVE_EXPECTED_NET');
+      assert.ok(preview.plan.expectedNetPct > 0);
       assert.equal(preview.orderExecutionEnabled, false);
       const result = await engine.cycle();
-      assert.equal(result.reason, 'FORWARD_CRITERIA_NOT_MET');
-      assert.equal(context.writes.length, 0);
+      assert.equal(result.status, 'POSITION_OPEN');
+      assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
     });
   }
 });
 
-test('negative completed net PnL blocks entry despite a winrate above 50%', async t => {
-  const { engine, context } = fixture(t);
+test('negative total simulated net cannot veto a positive current prediction', async t => {
+  const { engine, context } = fixture(t, { adaptive: true });
   context.evidence.forEach((r, i) => { r.exitOutcome.simulatedNetPct = i < 3 ? 0.1 : -1; });
   const preview = await engine.preflight();
   assert.equal(preview.evidence.directionAccuracy, 0.75);
   assert.equal(preview.evidence.netWinRate, 0.75);
   assert.ok(preview.evidence.totalShadowNetUsdtAt100Notional < 0);
-  assert.equal(preview.evidence.matchesUserCriteria, false);
-  assert.equal(preview.status, 'BLOCKED_BY_FORWARD_RESULTS');
+  assert.equal(preview.evidence.historicalCriteriaMet, false);
+  assert.equal(preview.evidence.usedForEntry, false);
+  assert.equal(preview.status, 'CONFIGURATION_VERIFIED_READ_ONLY');
   assert.equal(context.writes.length, 0);
   const result = await engine.cycle();
-  assert.equal(result.reason, 'FORWARD_CRITERIA_NOT_MET');
-  assert.equal(context.writes.length, 0);
-  assert.equal(context.algorithms.length, 0);
+  assert.equal(result.status, 'POSITION_OPEN');
+  assert.ok(engine.state.tracked.plan.expectedNetPct > 0);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
+  assert.equal(context.algorithms.length, 2);
 });
 
 for (const winrate of [0.25, 0.5]) test(`positive net PnL qualifies adaptive entry at ${winrate * 100}% winrate`, async t => {
@@ -446,14 +454,15 @@ for (const winrate of [0.25, 0.5]) test(`positive net PnL qualifies adaptive ent
   const preview = await engine.preflight();
   assert.equal(preview.evidence.netWinRate, winrate);
   assert.ok(preview.evidence.totalShadowNetUsdtAt100Notional > 0);
-  assert.equal(preview.evidence.matchesUserCriteria, true);
-  assert.equal(preview.evidence.selectionCriterion, 'DIRECTION_ABOVE_50_AND_POSITIVE_NET');
+  assert.equal(preview.evidence.historicalCriteriaMet, true);
+  assert.equal(preview.evidence.usedForEntry, false);
+  assert.equal(preview.entryCriterion, 'PER_FORECAST_POSITIVE_EXPECTED_NET');
   assert.equal(context.writes.length, 0);
   assert.equal((await engine.cycle()).status, 'POSITION_OPEN');
   assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
 });
 
-test('legacy exit results cannot supply the winrate for the TP1/TP2 policy', async t => {
+test('legacy exit results are excluded from current historical reporting without blocking entry', async t => {
   const { engine, context, config } = fixture(t);
   context.evidence.forEach(r => { delete r.exitPlan.riskPolicyId; });
   const evidence = candidateEvidence(context.forecasts, config, 'frozen-60-model');
@@ -461,9 +470,10 @@ test('legacy exit results cannot supply the winrate for the TP1/TP2 policy', asy
   assert.equal(evidence.directionAccuracy, 0.75);
   assert.equal(evidence.completedShadowTrades, 0);
   assert.equal(evidence.netWinRate, null);
-  assert.equal(evidence.matchesUserCriteria, false);
-  assert.equal((await engine.cycle()).reason, 'FORWARD_CRITERIA_NOT_MET');
-  assert.equal(context.writes.length, 0);
+  assert.equal(evidence.historicalCriteriaMet, false);
+  assert.equal(evidence.usedForEntry, false);
+  assert.equal((await engine.cycle()).status, 'POSITION_OPEN');
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
 });
 
 test('entry rechecks both target levels against the current quote and projected price', async t => {
@@ -519,14 +529,15 @@ test('a supported target beyond q75 can enter while preserving estimated net 2:1
   assert.equal(context.writes.filter(r => r.method === 'order').length, 1);
 });
 
-test('outcomes from a different reachability model cannot qualify the current policy', async t => {
+test('outcomes from a different reachability model stay outside historical reporting', async t => {
   const { engine, context, config } = fixture(t);
   context.evidence.forEach(r => { r.exitPlan.reachabilityModelId = 'other-reachability'; });
   const evidence = candidateEvidence(context.forecasts, config, 'frozen-60-model', 'frozen-reach-60-model');
   assert.equal(evidence.completedShadowTrades, 0);
-  assert.equal(evidence.matchesUserCriteria, false);
-  assert.equal((await engine.cycle()).reason, 'FORWARD_CRITERIA_NOT_MET');
-  assert.equal(context.writes.length, 0);
+  assert.equal(evidence.historicalCriteriaMet, false);
+  assert.equal(evidence.usedForEntry, false);
+  assert.equal((await engine.cycle()).status, 'POSITION_OPEN');
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
 });
 
 test('forecast selection rejects reachability from a different model version', t => {
@@ -985,11 +996,10 @@ test('primary fallback cannot bypass Gemini HOLD, conflict, low confidence or hi
   }
 });
 
-test('primary fallback preserves the original profitability and account risk gates', async t => {
+test('primary fallback preserves per-prediction profitability and account risk gates', async t => {
   for (const block of [
     context => { context.wallet -= 5; },
     context => { context.forecasts.records[0].exitPlan.expectedNetPct = 0; },
-    context => { context.evidence.forEach(row => { row.outcome.correct = false; }); },
     context => { context.available = 4; },
   ]) {
     const { engine, context, config } = fixture(t, { adaptive: true, aiReview: true, aiFailureMode: 'PRIMARY_FALLBACK' });
@@ -1000,6 +1010,18 @@ test('primary fallback preserves the original profitability and account risk gat
     assert.equal(context.writes.length, 0);
     assert.equal(engine.state.tracked, null);
   }
+});
+
+test('primary fallback can enter a positive prediction while total simulation history is negative', async t => {
+  const { engine, context, config } = fixture(t, { adaptive: true, aiReview: true, aiFailureMode: 'PRIMARY_FALLBACK' });
+  Object.assign(approveAi(context, config), { status: 'UNAVAILABLE', reason: 'AI_REVIEW_PROVIDER_ERROR' });
+  context.evidence.forEach(row => { row.outcome.correct = false; row.exitOutcome.simulatedNetPct = -1; });
+  const result = await engine.cycle();
+  assert.equal(result.status, 'POSITION_OPEN');
+  assert.equal(result.evidence.usedForEntry, false);
+  assert.ok(result.evidence.totalShadowNetUsdtAt100Notional < 0);
+  assert.ok(engine.state.tracked.plan.expectedNetPct > 0);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
 });
 
 test('a Gemini veto arriving during fallback preparation still cancels the unsent trade', async t => {
@@ -1470,18 +1492,57 @@ test('8.89 USDT can fund one hedge side without reserving margin for both sides'
   assert.equal(engine.state.initialWalletUsdt, 10.8);
 });
 
-test('negative forward evidence remains the entry blocker even with sufficient single-side funds', async t => {
+test('a negative current prediction still blocks entry after removing the total simulation gate', async t => {
   const { engine, context } = fixture(t, { adaptive: true, hedged: true });
   context.wallet = context.available = 8.89;
   for (const record of context.evidence) record.exitOutcome.simulatedNetPct = -0.5;
   Object.assign(context.forecasts.records[0].exitPlan, { status: 'UNAVAILABLE', reason: 'NON_POSITIVE_EXPECTED_NET' });
   const result = await engine.cycle();
-  assert.equal(result.reason, 'FORWARD_CRITERIA_NOT_MET');
-  assert.equal(result.evidence.matchesUserCriteria, false);
+  assert.equal(result.reason, 'NON_POSITIVE_EXPECTED_NET');
+  assert.equal(result.evidence.historicalCriteriaMet, false);
+  assert.equal(result.evidence.usedForEntry, false);
   assert.ok(result.evidence.totalShadowNetUsdtAt100Notional < 0);
-  assert.equal((await engine.preflight()).reason, 'FORWARD_CRITERIA_NOT_MET');
+  assert.equal((await engine.preflight()).reason, 'NON_POSITIVE_EXPECTED_NET');
   assert.equal(context.writes.length, 0);
 });
+
+for (const direction of ['UP', 'DOWN']) test(direction + ' hedge entry uses positive per-prediction net despite negative total history', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true, direction });
+  context.wallet = context.available = 8.89;
+  for (const row of context.evidence) { row.exitOutcome.simulatedNetPct = -1; row.outcome.correct = false; }
+  const preview = await engine.preflight();
+  assert.equal(preview.status, 'CONFIGURATION_VERIFIED_READ_ONLY');
+  assert.equal(preview.evidence.usedForEntry, false);
+  assert.ok(preview.evidence.totalShadowNetUsdtAt100Notional < 0);
+  assert.equal(preview.evidence.directionAccuracy, 0);
+  assert.ok(preview.plan.expectedNetPct > 0);
+  const result = await engine.cycle();
+  assert.equal(result.status, 'POSITION_OPEN');
+  assert.equal(result.entryCriterion, 'PER_FORECAST_POSITIVE_EXPECTED_NET');
+  assert.deepEqual(result.openSides, [direction === 'UP' ? 'LONG' : 'SHORT']);
+  assert.equal(context.writes.filter(row => row.method === 'order').length, 1);
+  assert.equal(context.algorithms.length, 2);
+});
+
+test('a positive per-prediction entry does not require any completed simulation history', async t => {
+  const { engine, context } = fixture(t, { adaptive: true, hedged: true });
+  context.forecasts.records = [context.forecasts.records[0]];
+  const preview = await engine.preflight();
+  assert.equal(preview.evidence.directionAccuracy, null);
+  assert.equal(preview.evidence.completedShadowTrades, 0);
+  assert.equal(preview.evidence.usedForEntry, false);
+  assert.equal((await engine.cycle()).status, 'POSITION_OPEN');
+});
+
+for (const value of [0, -0.1, null, undefined, NaN, Infinity, '0.1']) {
+  test('adaptive forecast with nonpositive or invalid per-prediction net cannot enter: ' + value, async t => {
+    const { engine, context } = fixture(t, { adaptive: true, hedged: true });
+    context.forecasts.records[0].exitPlan.expectedNetPct = value;
+    assert.equal((await engine.cycle()).reason, 'NON_POSITIVE_EXPECTED_NET');
+    assert.equal((await engine.preflight()).reason, 'NON_POSITIVE_EXPECTED_NET');
+    assert.equal(context.writes.length, 0);
+  });
+}
 
 async function interruptProtectionReads(engine, exchange) {
   const readPosition = exchange.fapiPrivateV3GetPositionRisk;

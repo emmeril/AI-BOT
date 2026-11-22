@@ -10,6 +10,7 @@ const { buildAiReviewConfig } = require('./ai-review-policy');
 const { mostLikelyDirection } = require('./direction-model');
 
 const PREFIX = 'p60-';
+const ENTRY_CRITERION = 'PER_FORECAST_POSITIVE_EXPECTED_NET';
 const asBoolean = value => value === true || value === 'true';
 
 function buildLiveConfig(environment = {}) {
@@ -25,6 +26,7 @@ function buildLiveConfig(environment = {}) {
     sessionLossBudgetUsdt: Number(environment.PREDICTIVE_LIVE_LOSS_BUDGET_USDT || 5),
     feeReserveUsdt: 0.1, intervalMs: 5000, maxForecastAgeMs: 120000,
     riskPolicyId: environment.PREDICTIVE_LIVE_RISK_POLICY_ID || ADAPTIVE_POLICY_ID,
+    entryCriterion: ENTRY_CRITERION,
     forecastFile: path.resolve(environment.PREDICTIVE_LIVE_FORECAST_FILE || 'predictive-results/DOGEUSDT-adaptive-shadow-v5.json'),
     stateFile: path.resolve(environment.PREDICTIVE_LIVE_STATE_FILE || 'predictive-results/DOGEUSDT-live-state.json'),
     modelFile: path.resolve(environment.PREDICTIVE_LIVE_MODEL_FILE || 'predictive-results/DOGEUSDT-direction-v2/model-60m.json'),
@@ -73,6 +75,13 @@ function selectLiveForecast(state, config, expectedModelId, now = Date.now(), ex
       plan.expiresAt !== latest.targetCloseTime || !(plan.expiresAt > now) ||
       ![plan.takeProfit, plan.stopLoss].every(value => Number.isFinite(value) && value > 0)) {
     throw new Error('Forecast has no compatible fresh exit estimate');
+  }
+  if (config.riskPolicyId === ADAPTIVE_POLICY_ID &&
+      (!Number.isFinite(plan.expectedNetPct) || plan.expectedNetPct <= 1e-12)) {
+    const error = new Error('Forecast has no positive expected net after costs');
+    error.code = 'EXIT_SETUP_REJECTED';
+    error.reason = 'NON_POSITIVE_EXPECTED_NET';
+    throw error;
   }
   return latest;
 }
@@ -133,8 +142,8 @@ function candidateEvidence(state, config, expectedModelId, expectedReachabilityM
     directionEvaluated: directions.length, directionAccuracy: accuracy,
     completedShadowTrades: trades.length, netWinRate: winrate,
     totalShadowNetUsdtAt100Notional: net, overlappingForecasts: config.riskPolicyId !== ADAPTIVE_POLICY_ID,
-    selectionCriterion: 'DIRECTION_ABOVE_50_AND_POSITIVE_NET',
-    matchesUserCriteria: accuracy > 0.5 && trades.length > 0 && Number.isFinite(net) && net > 0 };
+    usedForEntry: false, historicalCriterion: 'DIRECTION_ABOVE_50_AND_POSITIVE_NET',
+    historicalCriteriaMet: accuracy > 0.5 && trades.length > 0 && Number.isFinite(net) && net > 0 };
 }
 function openPositions(rows) {
   if (!Array.isArray(rows)) throw new Error('Invalid position response');

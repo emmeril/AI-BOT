@@ -59,6 +59,7 @@ async function main() {
     if (!active && !engine.state.pausedReason) await engine.configureAccount();
     console.log('[PREDICTIVE LIVE] DOGEUSDT horizon=60 marginPerPosition=5USDT leverage=10 notionalPerPosition=50USDT isolated maxPositions=' + config.maxOpenPositions);
     console.log('[PREDICTIVE LIVE] ' + JSON.stringify({ positionExitPolicy: config.positionExitPolicy,
+      entryCriterion: config.entryCriterion, historicalResultsGate: false,
       timeBasedPositionExit: config.positionExitPolicy === 'HORIZON', maxOpenPositions: config.maxOpenPositions,
       maxTotalNotionalUsdt: config.maxTotalNotionalUsdt, aiReviewEnabled: config.aiReview.enabled,
       aiReviewRequired: config.aiReview.enabled && config.aiReview.failureMode === 'BLOCK',

@@ -2,7 +2,7 @@
 
 const { buildLiveConfig, buildEntryPlan, selectLiveForecast, positionDirectionReview } = require('./live-policy');
 
-function simulatePositionPolicy({ candles, frames, gates, market, reachabilityModel, funding = [],
+function simulatePositionPolicy({ candles, frames, market, reachabilityModel, funding = [],
   from, to, policy, initialWalletUsdt = 10.8, makeEntryPlan }) {
   if (!['HORIZON', 'PREDICTION_REVERSAL'].includes(policy) || !(initialWalletUsdt > 0) ||
       !Number.isFinite(from) || !Number.isFinite(to) || to <= from || frames.length !== candles.length) {
@@ -103,8 +103,7 @@ function simulatePositionPolicy({ candles, frames, gates, market, reachabilityMo
     } else if (!sessionPause) {
       if (initialWalletUsdt - wallet >= config.sessionLossBudgetUsdt) {
         sessionPause = { time: bar.closeTime, walletUsdt: wallet, reason: 'SESSION_LOSS_BUDGET_REACHED' };
-      } else if (gates && gates[index]?.matchesUserCriteria !== true) skip('FORWARD_CRITERIA_NOT_MET');
-      else if (forecast?.status === 'FORECAST' && ['UP', 'DOWN'].includes(forecast.direction) &&
+      } else if (forecast?.status === 'FORECAST' && ['UP', 'DOWN'].includes(forecast.direction) &&
           forecast.exitPlan?.status === 'ESTIMATED' && forecast.exitPlan.expectedNetPct > 0) pendingEntry = forecast;
       else skip('NO_POSITIVE_NET_CANDIDATE');
     }
